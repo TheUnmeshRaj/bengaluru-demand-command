@@ -127,6 +127,8 @@ The relevant topics are:
 - Uses idempotence and `acks=all`
 - Reports delivered and failed messages
 - Publishes producer progress to `pipeline_logs`
+- Keeps the original ride time in `event_time` and uses Kafka's send timestamp
+  for retention so historical rides are available to the streaming consumer
 - Is bounded to 100,000 records in the Compose demo
 
 The producer waits for the streaming service healthcheck, preventing it from

@@ -163,11 +163,7 @@ def create_ride_event(row):
         )
     }
 
-    timestamp_ms = int(
-        event_timestamp.timestamp() * 1000
-    )
-
-    return event, timestamp_ms, event_timestamp
+    return event, event_timestamp
 
 
 # ==================================================
@@ -228,9 +224,7 @@ def publish_rides(limit, speedup, max_sleep):
             if limit > 0 and processed >= limit:
                 break
 
-            event, timestamp_ms, current_timestamp = (
-                create_ride_event(row)
-            )
+            event, current_timestamp = create_ride_event(row)
 
             # Verify chronological order.
             if (
@@ -267,14 +261,14 @@ def publish_rides(limit, speedup, max_sleep):
                 event["pickup_zone_id"].encode("utf-8")
             )
 
-            # Publish to Kafka.
+            # Kafka uses the send time for retention. The payload keeps
+            # the historical event time used for forecasting windows.
             while True:
                 try:
                     producer.produce(
                         topic=TOPIC_NAME,
                         key=message_key,
                         value=message_value,
-                        timestamp=timestamp_ms,
                         callback=delivery_report
                     )
                     break
