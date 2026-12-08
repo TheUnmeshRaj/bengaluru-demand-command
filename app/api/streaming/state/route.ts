@@ -2,7 +2,8 @@ import { NextResponse } from "next/server";
 
 export async function GET() {
   try {
-    const response = await fetch("http://streaming:8000/state", {
+    const upstream = process.env.STREAMING_STATE_URL ?? "http://streaming:8000/state";
+    const response = await fetch(upstream, {
       cache: "no-store",
     });
     if (!response.ok) {

@@ -20,7 +20,11 @@ def main():
     parser.add_argument("--mae-threshold", type=float, default=5.0)
     args = parser.parse_args()
     model = PersistenceBaseline() if args.baseline else joblib.load(args.model)
-    coordinator = Coordinator(model, mae_threshold=args.mae_threshold)
+    coordinator = Coordinator(
+        model,
+        mae_threshold=args.mae_threshold,
+        model_name=args.model.stem if args.model else "persistence_baseline",
+    )
     with args.windows.open(encoding="utf-8") as windows:
         for line_number, line in enumerate(windows, start=1):
             if not line.strip():

@@ -140,14 +140,15 @@ finishing before the consumer is ready.
 - Uses five-minute zone windows
 - Maintains recent demand history for feature construction
 - Builds time, zone, weather, and event features
-- Loads `ml_results/models/RandomForest_contextual.joblib`
-- Predicts `Target_Next_15min`
+- Runs LangGraph on each closed window to validate, forecast, advise, and evaluate
+- Loads `ml_results/models/RandomForest_contextual.joblib` when available
+- Uses the labeled persistence fallback if the primary model cannot forecast
 - Publishes predictions to `predictions`
 - Consumes `pipeline_logs` for dashboard-visible logs
 - Tracks consumed events, predictions, errors, zones, and recent logs
 - Exposes `/health`
 - Exposes `/state`
-- Commits Kafka offsets after a completed window
+- Commits Kafka offsets after buffered windows are published during an idle flush
 - Uses `earliest` offsets so a fresh demo does not miss already-published replay
   events
 - Ignores duplicate `ride_id` values

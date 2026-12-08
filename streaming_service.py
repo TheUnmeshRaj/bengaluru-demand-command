@@ -22,20 +22,14 @@ from pathlib import Path
 from typing import Any
 
 import joblib
-import pandas as pd
 from confluent_kafka import Consumer, KafkaError, KafkaException, Producer
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from demand_features import (
-    IST,
-    ZONE_NAMES,
-    feature_row,
-    normalize_context,
-    parse_event_time,
-    safe_float,
-    window_start,
-)
+from demand_agents.coordinator import Coordinator
+from demand_agents.data_guard import event_timestamp
+from demand_agents.performance_learner import WINDOW
+from demand_features import IST, ZONE_NAMES, window_start
 
 ROOT = Path(__file__).resolve().parent
 BROKER = os.getenv("KAFKA_BROKER", "localhost:9092")
@@ -67,7 +61,9 @@ state: dict[str, Any] = {
     "outputTopic": OUTPUT_TOPIC,
     "window": "5 minutes",
     "horizon": "15 minutes",
-    "predictor": "RandomForest_contextual",
+    "predictor": None,
+    "agentCycle": None,
+    "rejected": 0,
     "delivery": "acks=all, idempotence enabled",
     "lastWindow": None,
     "consumed": 0,
@@ -80,67 +76,69 @@ state: dict[str, Any] = {
 }
 
 
-def publish_predictions(
-    model: Any,
-    producer: Producer,
-    counts: dict[str, int],
-    histories: dict[str, deque[float]],
-    contexts: dict[str, dict[str, Any]],
-    timestamp: datetime,
-) -> None:
-    zone_ids = sorted(set(ZONE_NAMES) | set(counts))
-    rows = [
-        feature_row(zone_id, timestamp, counts.get(zone_id, 0), histories[zone_id], contexts.get(zone_id, {}))
-        for zone_id in zone_ids
-    ]
-    predictions = model.predict(pd.DataFrame(rows))
-    for row, prediction in zip(rows, predictions):
-        zone_id = row["Zone_ID"]
-        count = row["Demand_Last_5min"]
-        value = max(0.0, float(prediction))
-        context = contexts.get(zone_id, normalize_context({}))
+def publish_cycle(producer: Producer, cycle: dict[str, Any]) -> None:
+    timestamp = datetime.fromisoformat(cycle["cycle_id"])
+    model_name = cycle["forecast_model"]
+    zones = {}
+    errors = []
+
+    def on_delivery(error, _message):
+        if error is not None:
+            errors.append(str(error))
+
+    for zone_id, value in cycle["forecasts"].items():
+        count = cycle["observed_counts"][zone_id]
+        name = ZONE_NAMES[zone_id]
         event = {
             "schema_version": 1,
-            "prediction_time": timestamp.isoformat(),
+            "prediction_time": cycle["cycle_id"],
             "prediction_horizon_minutes": 15,
             "zone_id": zone_id,
-            "zone": ZONE_NAMES.get(zone_id, zone_id),
-            "predicted_demand": round(value, 2),
+            "zone": name,
+            "predicted_demand": value,
             "demand_last_5min": count,
-            "model": "RandomForest_contextual",
+            "model": model_name,
         }
         producer.produce(
             OUTPUT_TOPIC,
             key=zone_id.encode(),
             value=json.dumps(event).encode(),
+            on_delivery=on_delivery,
         )
-        with state_lock:
-            state["zones"][zone_id] = {
-                "id": zone_id,
-                "name": event["zone"],
-                "average15": value,
-                "total": value,
-                "rows": 1,
-                "latest": {
-                    "timestamp": timestamp.strftime("%Y-%m-%d %H:%M:%S"),
-                    "demandLast5": count,
-                    "prediction15": value,
-                    "hour": timestamp.hour,
-                    "weather": context.get("weather") or "Clear",
-                    "rain": safe_float(context.get("rain_intensity")),
-                    "event": bool(context.get("event_flag")),
-                    "eventType": context.get("event_type") or "No event",
-                },
-            }
-    producer.flush(10)
+        zones[zone_id] = {
+            "id": zone_id,
+            "name": name,
+            "average15": value,
+            "total": value,
+            "rows": 1,
+            "latest": {
+                "timestamp": timestamp.strftime("%Y-%m-%d %H:%M:%S"),
+                "demandLast5": count,
+                "prediction15": value,
+                "hour": timestamp.hour,
+                **cycle["zone_context"][zone_id],
+            },
+        }
+    if producer.flush(10) or errors:
+        raise RuntimeError(f"Prediction delivery failed: {errors or 'flush timed out'}")
+
     with state_lock:
-        state["published"] += len(zone_ids)
+        state["zones"] = zones
+        state["published"] += len(zones)
         state["lastWindow"] = timestamp.strftime("%Y-%m-%d %H:%M:%S")
-        state["logs"].appendleft({
-            "time": datetime.now(IST).strftime("%H:%M:%S"),
-            "level": "PRED",
-            "message": f"Forecast published · model=RandomForest_contextual · horizon=15m · {len(zone_ids)} zones",
-        })
+        state["predictor"] = model_name
+        state["rejected"] += len(cycle["rejected"])
+        state["duplicates"] += sum(item["reason"] == "duplicate_ride" for item in cycle["rejected"])
+        state["agentCycle"] = {
+            key: cycle[key]
+            for key in ("cycle_id", "brief", "route", "advisories", "evaluation", "escalations", "degraded")
+        }
+    if zones:
+        append_log("PRED", f"Forecast published · {model_name} · 15 min · {len(zones)} zones")
+    if cycle["degraded"]:
+        append_log("WARN", f"Primary model unavailable for {cycle['cycle_id']}")
+    for message in cycle["escalations"]:
+        append_log("WARN", message)
 
 
 def append_log(level: str, message: str) -> None:
@@ -187,102 +185,70 @@ def consume_loop() -> None:
         "acks": "all",
         "client.id": "bengaluru-demand-predictor",
     })
-    model = joblib.load(MODEL_PATH)
-    histories: dict[str, deque[float]] = defaultdict(lambda: deque(maxlen=12))
-    window_counts: dict[datetime, dict[str, int]] = defaultdict(lambda: defaultdict(int))
-    window_contexts: dict[datetime, dict[str, dict[str, Any]]] = defaultdict(dict)
+    windows: dict[datetime, list[dict]] = defaultdict(list)
     max_event_time: datetime | None = None
     last_message_at = datetime.now(IST)
-    seen_ids: set[str] = set()
-    seen_order: deque[str] = deque(maxlen=100000)
     finalized_window: datetime | None = None
-
-    def remember_event(event_id: str) -> bool:
-        if not event_id:
-            return True
-        if event_id in seen_ids:
-            return False
-        if len(seen_order) == seen_order.maxlen:
-            seen_ids.discard(seen_order.popleft())
-        seen_order.append(event_id)
-        seen_ids.add(event_id)
-        return True
-
-    def finalize_window(
-        window: datetime,
-        counts: dict[str, int],
-        contexts: dict[str, dict[str, Any]],
-    ) -> None:
-        nonlocal finalized_window
-        publish_predictions(model, producer, counts, histories, contexts, window)
-        for zone_id in set(ZONE_NAMES) | set(counts):
-            histories[zone_id].append(float(counts.get(zone_id, 0)))
-        finalized_window = window
-        append_log("INFO", f"Window closed · {window.strftime('%Y-%m-%d %H:%M:%S')} · {len(set(ZONE_NAMES) | set(counts))} zones")
+    uncommitted = False
 
     def finalize_ready_windows(force: bool = False) -> None:
-        if not window_counts:
+        nonlocal finalized_window
+        if not windows or max_event_time is None:
             return
-        cutoff = None if force else (
-            max_event_time - timedelta(minutes=ALLOWED_LATENESS_MINUTES)
-            if max_event_time is not None
-            else None
-        )
-        ready = sorted(
-            window_counts
-            if force
-            else [window for window in window_counts if cutoff is not None and window <= cutoff]
-        )
-        for window in ready:
-            finalize_window(window, window_counts.pop(window), window_contexts.pop(window))
-    consumer.subscribe([INPUT_TOPIC])
-    logger.info("Connected to Kafka at %s; consuming %s", BROKER, INPUT_TOPIC)
-    with state_lock:
-        state["logs"].appendleft({
-            "time": datetime.now(IST).strftime("%H:%M:%S"),
-            "level": "INFO",
-            "message": f"Consumer subscribed to {INPUT_TOPIC}",
-        })
+        watermark = max_event_time - timedelta(minutes=ALLOWED_LATENESS_MINUTES)
+        last_ready = max(windows) if force else min(max(windows), window_start(watermark) - WINDOW)
+        current = min(windows) if finalized_window is None else finalized_window + WINDOW
+        while current <= last_ready:
+            cycle = coordinator.run_cycle(current + WINDOW, windows.get(current, []))
+            publish_cycle(producer, cycle)
+            windows.pop(current, None)
+            finalized_window = current
+            current += WINDOW
+
     try:
+        try:
+            model = joblib.load(MODEL_PATH)
+        except Exception:
+            logger.exception("Unable to load %s. Starting with the persistence fallback.", MODEL_PATH)
+            model = None
+        coordinator = Coordinator(model)
+        consumer.subscribe([INPUT_TOPIC])
+        append_log("INFO", f"Consumer subscribed to {INPUT_TOPIC}")
         while True:
             message = consumer.poll(1.0)
             if message is None:
-                if window_counts and (datetime.now(IST) - last_message_at).total_seconds() >= IDLE_FLUSH_SECONDS:
+                if uncommitted and (datetime.now(IST) - last_message_at).total_seconds() >= IDLE_FLUSH_SECONDS:
                     finalize_ready_windows(force=True)
                     consumer.commit(asynchronous=False)
+                    uncommitted = False
                 continue
             if message.error():
                 if message.error().code() == KafkaError._PARTITION_EOF:
                     continue
                 raise KafkaException(message.error())
-            event = json.loads(message.value().decode("utf-8"))
+
+            last_message_at = datetime.now(IST)
+            uncommitted = True
             with state_lock:
                 state["consumed"] += 1
-                if state["consumed"] % 1000 == 0:
-                    state["logs"].appendleft({
-                        "time": datetime.now(IST).strftime("%H:%M:%S"),
-                        "level": "INFO",
-                        "message": f"Consumed {state['consumed']:,} ride events",
-                    })
-            event_id = str(event.get("ride_id") or "")
-            if not remember_event(event_id):
-                with state_lock:
-                    state["duplicates"] += 1
-                append_log("WARN", f"Duplicate ride ignored · {event_id}")
-                continue
-            last_message_at = datetime.now(IST)
-            with state_lock:
                 state["status"] = "connected"
-            timestamp = parse_event_time(event.get("event_time"))
+            try:
+                event = json.loads(message.value() or b"null")
+            except ValueError:
+                event = None
+            timestamp = event_timestamp(event)
+            if timestamp is None:
+                with state_lock:
+                    state["rejected"] += 1
+                append_log("WARN", "Data Guard skipped a record without a usable event timestamp")
+                continue
             current_window = window_start(timestamp)
             if finalized_window is not None and current_window <= finalized_window:
                 with state_lock:
                     state["lateEvents"] += 1
-                append_log("WARN", f"Late ride ignored · window={current_window.strftime('%H:%M:%S')}")
+                append_log("WARN", f"Late ride ignored · window={current_window.isoformat()}")
                 continue
-            zone_id = str(event["pickup_zone_id"])
-            window_counts[current_window][zone_id] += 1
-            window_contexts[current_window][zone_id] = normalize_context(event)
+            windows[current_window].append(event)
             max_event_time = max(max_event_time, timestamp) if max_event_time is not None else timestamp
             finalize_ready_windows()
     except Exception:

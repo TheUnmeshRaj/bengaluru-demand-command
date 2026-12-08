@@ -16,16 +16,18 @@ class PerformanceLearner:
     def observe(self, window_end, counts):
         self.actuals.append(counts)
         origin = window_end - HORIZON
-        forecasts = self.pending.pop(origin, None)
-        if forecasts is None:
+        pending = self.pending.pop(origin, None)
+        if pending is None:
             self.high_error_cycles = 0
             return None
+        forecasts, model = pending
         actuals = {zone: sum(window[zone] for window in self.actuals) for zone in forecasts}
         errors = {zone: round(forecasts[zone] - count, 2) for zone, count in actuals.items()}
         mae = sum(abs(error) for error in errors.values()) / len(errors)
         rmse = sqrt(sum(error ** 2 for error in errors.values()) / len(errors))
         self.high_error_cycles = self.high_error_cycles + 1 if mae > self.mae_threshold else 0
         return {
+            "model": model,
             "forecast_origin": origin.isoformat(),
             "actuals": actuals,
             "errors": errors,
@@ -34,5 +36,5 @@ class PerformanceLearner:
             "review_requested": self.high_error_cycles >= 3,
         }
 
-    def track(self, origin, forecasts):
-        self.pending[origin] = forecasts.copy()
+    def track(self, origin, forecasts, model):
+        self.pending[origin] = (forecasts.copy(), model)

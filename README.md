@@ -46,7 +46,7 @@ Diwali event, so the dashboard does not present Diwali as a project fact.
 
 ## Agent cycle and offline replay
 
-The `demand_agents` package runs six Python agents in sequence. It validates
+The `demand_agents` package runs the agent cycle with LangGraph. It validates
 records, updates zone state, forecasts demand, ranks zones, evaluates mature
 forecasts, and returns a brief for a human operator. It uses the same feature
 builder as the live service. The dispatch advisor ranks positive demand increases
@@ -77,20 +77,23 @@ review threshold is MAE above five rides per zone for three consecutive
 evaluations. Set `--mae-threshold` to tune it. A review request is for the
 operator to investigate and decide whether to retrain.
 
-### Kafka integration
+### Live Kafka and dashboard
 
-Create one `Coordinator(model)` for the consumer and call
-`coordinator.run_cycle(window_end, events)` for each finalized window, before
-discarding its original records. Pass decoded ride records with the producer's
-`ride_id`, `pickup_zone_id` and `event_time` fields. The timezone-aware
-`window_end` is exclusive and also serves as the forecast origin. The current
-streaming service buckets by start time, so add five minutes to that key.
-Call in order and include confirmed empty windows. Repeating the most recent
-window returns its previous result.
+The streaming service invokes the same LangGraph coordinator after Kafka closes
+each five-minute window. The planner tries the contextual Random Forest first
+and sends failed or unavailable predictions to the persistence fallback. The
+selected model is labeled in every prediction. Repeated fallbacks and repeated
+high forecast errors are surfaced for human review.
 
-Publish or store the returned result using `cycle_id` as the key. The returned
-rejections include the input record index and reason. The caller owns
-durable storage, Kafka offsets, and replay of state after restart. The
-coordinator keeps its last 12 counts per zone, pending forecasts, and up to
-100,000 recent ride IDs in memory. Initial lag values use the existing live
-feature builder's zero defaults until earlier windows have been replayed.
+Run the existing Docker Compose setup and open the Kafka console at
+`http://localhost:3000/kafka`. The console displays the latest graph route,
+forecast source, advisory rankings, mature forecast errors, and review messages.
+Input and output still use the configured ride and prediction topics. Forecast
+timestamps mark the end of the observed five-minute window and the start of the
+next fifteen minutes.
+
+The Kafka consumer fills gaps between finalized event-time windows with empty
+windows. The replay's idle timeout closes the final buffered windows. The
+coordinator keeps recent counts, ride IDs, and pending evaluations in memory.
+Restarting the service resets that state, so replay earlier windows to rebuild
+history for an evaluation run.
