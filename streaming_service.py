@@ -27,6 +27,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from demand_agents.coordinator import Coordinator
+from demand_agents.postgres_memory import PostgresMemory
 from demand_agents.data_guard import event_timestamp
 from demand_agents.performance_learner import WINDOW
 from demand_features import IST, ZONE_NAMES, window_start
@@ -40,6 +41,10 @@ GROUP_ID = os.getenv("KAFKA_GROUP_ID", "bengaluru-demand-predictor")
 LOG_GROUP_ID = os.getenv("KAFKA_LOG_GROUP_ID", "bengaluru-dashboard-log-reader")
 IDLE_FLUSH_SECONDS = float(os.getenv("STREAM_IDLE_FLUSH_SECONDS", "3"))
 ALLOWED_LATENESS_MINUTES = float(os.getenv("STREAM_ALLOWED_LATENESS_MINUTES", "15"))
+POSTGRES_DSN = os.getenv(
+    "POSTGRES_DSN",
+    "postgresql://rideheli:rideheli@postgres:5432/rideheli",
+)
 MODEL_PATH = ROOT / "ml_results" / "models" / "RandomForest_contextual.joblib"
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -76,35 +81,13 @@ state: dict[str, Any] = {
 }
 
 
-def publish_cycle(producer: Producer, cycle: dict[str, Any]) -> None:
+def apply_cycle_state(cycle: dict[str, Any]) -> dict[str, Any]:
     timestamp = datetime.fromisoformat(cycle["cycle_id"])
     model_name = cycle["forecast_model"]
     zones = {}
-    errors = []
-
-    def on_delivery(error, _message):
-        if error is not None:
-            errors.append(str(error))
-
     for zone_id, value in cycle["forecasts"].items():
         count = cycle["observed_counts"][zone_id]
         name = ZONE_NAMES[zone_id]
-        event = {
-            "schema_version": 1,
-            "prediction_time": cycle["cycle_id"],
-            "prediction_horizon_minutes": 15,
-            "zone_id": zone_id,
-            "zone": name,
-            "predicted_demand": value,
-            "demand_last_5min": count,
-            "model": model_name,
-        }
-        producer.produce(
-            OUTPUT_TOPIC,
-            key=zone_id.encode(),
-            value=json.dumps(event).encode(),
-            on_delivery=on_delivery,
-        )
         zones[zone_id] = {
             "id": zone_id,
             "name": name,
@@ -119,22 +102,70 @@ def publish_cycle(producer: Producer, cycle: dict[str, Any]) -> None:
                 **cycle["zone_context"][zone_id],
             },
         }
+    with state_lock:
+        state["zones"] = zones
+        state["lastWindow"] = timestamp.strftime("%Y-%m-%d %H:%M:%S")
+        state["predictor"] = model_name
+        state["agentCycle"] = {
+            key: cycle[key]
+            for key in (
+                "cycle_id",
+                "brief",
+                "route",
+                "advisories",
+                "evaluation",
+                "escalations",
+                "degraded",
+                "coordinator_mode",
+                "agent_registry",
+            )
+        }
+    return zones
+
+
+def publish_cycle(
+    producer: Producer,
+    memory: PostgresMemory,
+    coordinator: Coordinator,
+    cycle: dict[str, Any],
+) -> None:
+    errors = []
+
+    def on_delivery(error, _message):
+        if error is not None:
+            errors.append(str(error))
+
+    for zone_id, value in cycle["forecasts"].items():
+        event = {
+            "schema_version": 1,
+            "prediction_time": cycle["cycle_id"],
+            "prediction_horizon_minutes": 15,
+            "zone_id": zone_id,
+            "zone": ZONE_NAMES[zone_id],
+            "predicted_demand": value,
+            "demand_last_5min": cycle["observed_counts"][zone_id],
+            "model": cycle["forecast_model"],
+        }
+        producer.produce(
+            OUTPUT_TOPIC,
+            key=zone_id.encode(),
+            value=json.dumps(event).encode(),
+            on_delivery=on_delivery,
+        )
     if producer.flush(10) or errors:
         raise RuntimeError(f"Prediction delivery failed: {errors or 'flush timed out'}")
 
+    memory.mark_published(cycle["cycle_id"])
+    apply_cycle_state(cycle)
     with state_lock:
-        state["zones"] = zones
-        state["published"] += len(zones)
-        state["lastWindow"] = timestamp.strftime("%Y-%m-%d %H:%M:%S")
-        state["predictor"] = model_name
-        state["rejected"] += len(cycle["rejected"])
-        state["duplicates"] += sum(item["reason"] == "duplicate_ride" for item in cycle["rejected"])
-        state["agentCycle"] = {
-            key: cycle[key]
-            for key in ("cycle_id", "brief", "route", "advisories", "evaluation", "escalations", "degraded")
+        state["published"] += len(cycle["forecasts"])
+        runtime = {
+            key: state[key]
+            for key in ("consumed", "published", "errors", "rejected", "duplicates", "lateEvents")
         }
-    if zones:
-        append_log("PRED", f"Forecast published · {model_name} · 15 min · {len(zones)} zones")
+    memory.save_runtime(coordinator.snapshot(), runtime)
+    if cycle["forecasts"]:
+        append_log("PRED", f"Forecast published · {cycle['forecast_model']} · 15 min · {len(cycle['forecasts'])} zones")
     if cycle["degraded"]:
         append_log("WARN", f"Primary model unavailable for {cycle['cycle_id']}")
     for message in cycle["escalations"]:
@@ -199,8 +230,24 @@ def consume_loop() -> None:
         last_ready = max(windows) if force else min(max(windows), window_start(watermark) - WINDOW)
         current = min(windows) if finalized_window is None else finalized_window + WINDOW
         while current <= last_ready:
+            if coordinator.last_window_end and current + WINDOW <= coordinator.last_window_end:
+                windows.pop(current, None)
+                finalized_window = current
+                current += WINDOW
+                continue
             cycle = coordinator.run_cycle(current + WINDOW, windows.get(current, []))
-            publish_cycle(producer, cycle)
+            with state_lock:
+                state["rejected"] += len(cycle["rejected"])
+                state["duplicates"] += sum(
+                    item["reason"] == "duplicate_ride"
+                    for item in cycle["rejected"]
+                )
+                runtime = {
+                    key: state[key]
+                    for key in ("consumed", "published", "errors", "rejected", "duplicates", "lateEvents")
+                }
+            if memory.save_cycle(cycle, coordinator.snapshot(), runtime):
+                publish_cycle(producer, memory, coordinator, cycle)
             windows.pop(current, None)
             finalized_window = current
             current += WINDOW
@@ -212,6 +259,24 @@ def consume_loop() -> None:
             logger.exception("Unable to load %s. Starting with the persistence fallback.", MODEL_PATH)
             model = None
         coordinator = Coordinator(model)
+        memory = PostgresMemory(POSTGRES_DSN, ZONE_NAMES)
+        coordinator_state, runtime_state, latest_cycle = memory.load()
+        coordinator.restore(coordinator_state)
+        if runtime_state:
+            with state_lock:
+                state.update(runtime_state)
+        if latest_cycle:
+            apply_cycle_state(latest_cycle)
+        finalized_window = (
+            coordinator.last_window_end - WINDOW
+            if coordinator.last_window_end
+            else None
+        )
+        for pending_cycle in memory.pending_cycles():
+            publish_cycle(producer, memory, coordinator, pending_cycle)
+        if latest_cycle:
+            apply_cycle_state(latest_cycle)
+        append_log("INFO", "PostgreSQL shared agent memory restored")
         consumer.subscribe([INPUT_TOPIC])
         append_log("INFO", f"Consumer subscribed to {INPUT_TOPIC}")
         while True:
@@ -221,6 +286,12 @@ def consume_loop() -> None:
                     finalize_ready_windows(force=True)
                     consumer.commit(asynchronous=False)
                     uncommitted = False
+                    with state_lock:
+                        runtime = {
+                            key: state[key]
+                            for key in ("consumed", "published", "errors", "rejected", "duplicates", "lateEvents")
+                        }
+                    memory.save_runtime(coordinator.snapshot(), runtime)
                 continue
             if message.error():
                 if message.error().code() == KafkaError._PARTITION_EOF:
@@ -232,18 +303,37 @@ def consume_loop() -> None:
             with state_lock:
                 state["consumed"] += 1
                 state["status"] = "connected"
+            raw_value = message.value() or b"null"
             try:
-                event = json.loads(message.value() or b"null")
-            except ValueError:
-                event = None
+                event = json.loads(raw_value)
+            except (ValueError, UnicodeDecodeError):
+                memory.save_quarantine(
+                    datetime.now(IST),
+                    -1,
+                    "invalid_json",
+                    {"raw_bytes_hex": raw_value.hex()},
+                )
+                with state_lock:
+                    state["rejected"] += 1
+                append_log("WARN", "Data Guard quarantined malformed JSON")
+                continue
             timestamp = event_timestamp(event)
             if timestamp is None:
+                memory.save_quarantine(datetime.now(IST), -1, "invalid_timestamp", event)
                 with state_lock:
                     state["rejected"] += 1
                 append_log("WARN", "Data Guard skipped a record without a usable event timestamp")
                 continue
             current_window = window_start(timestamp)
+            ride_id = event.get("ride_id") if isinstance(event, dict) else None
+            if ride_id in coordinator.seen_ids:
+                memory.save_quarantine(datetime.now(IST), -1, "duplicate_ride", event)
+                with state_lock:
+                    state["duplicates"] += 1
+                append_log("WARN", f"Duplicate ride ignored · {ride_id}")
+                continue
             if finalized_window is not None and current_window <= finalized_window:
+                memory.save_quarantine(datetime.now(IST), -1, "late_event", event)
                 with state_lock:
                     state["lateEvents"] += 1
                 append_log("WARN", f"Late ride ignored · window={current_window.isoformat()}")

@@ -111,6 +111,50 @@ live Kafka activity.
 - Three Kafka partitions configured
 - Healthcheck verifies that the broker responds
 
+### Agentic workflow and shared memory
+
+For an accessible walkthrough with the role-by-role behavior, workflow
+branches, database contents, and presentation run commands, see
+[the Agentic AI guide](docs/AGENTIC_AI_GUIDE.md).
+
+LangGraph executes the six documented roles for each closed five-minute
+window:
+
+1. **Data Guard** (simple reflex): validates event timestamps, IDs, and zones;
+   rejected records are written to PostgreSQL quarantine.
+2. **Demand State** (model-based reflex): updates per-zone demand history and
+   constructs the existing contextual model features.
+3. **Forecast Planner** (goal-based): runs the trained Random Forest, selecting
+   the labeled persistence baseline if that model is unavailable or fails.
+4. **Dispatch Advisor** (utility-based): ranks forecast increases as advisory
+   driver recommendations.
+5. **Performance Learner** (learning): evaluates forecasts after the next three
+   five-minute windows and requests operator review after repeated high error.
+6. **Coordinator** (hierarchical supervisor): records the route, creates a
+   factual brief, and includes any operator escalation.
+
+PostgreSQL is the shared durable memory. The service creates these schema/table
+groups on startup: `rides.events_clean`, `rides.events_quarantine`,
+`features.zone_window`, `predictions.zone_forecast`, `metrics.forecast_error`,
+`ops.briefs`, and `ops.agent_state`. Unpublished forecast rows form an outbox
+that is retried after restart. Kafka output is therefore at-least-once, not
+exactly-once.
+
+The rule-based coordinator brief is the default and needs no model download.
+Ollama/Qwen3 is optional. To enable it with Compose, first start Ollama and
+download the model, then recreate streaming with its URL set:
+
+```powershell
+$env:OLLAMA_BASE_URL = 'http://ollama:11434'
+$env:OLLAMA_MODEL = 'qwen3'
+docker compose --profile local-llm up -d ollama
+docker compose exec ollama ollama pull qwen3
+docker compose up -d --force-recreate streaming
+```
+
+The language model only writes the operator brief. Forecasting, dispatch
+ranking, and escalation rules remain in the existing Python pipeline.
+
 The relevant topics are:
 
 - `ride_requests`: incoming synthetic ride events
@@ -132,7 +176,8 @@ The relevant topics are:
 - Is bounded to 100,000 records in the Compose demo
 
 The producer waits for the streaming service healthcheck, preventing it from
-finishing before the consumer is ready.
+finishing before the consumer is ready. It is behind the Compose `replay`
+profile, so ordinary `docker compose up` does not publish rides automatically.
 
 ### Streaming service
 
@@ -180,9 +225,11 @@ Random Forest service.
 | Service | Purpose | Host access |
 |---|---|---|
 | `kafka` | Kafka broker | `localhost:9094` |
+| `postgres` | Durable agent memory and prediction outbox | `localhost:5432` |
 | `streaming` | Consumer, aggregation, prediction, API | `localhost:8000` |
-| `producer` | Synthetic ride replay | Container logs |
+| `producer` | Synthetic ride replay (opt-in `replay` profile) | Container logs |
 | `web` | Next.js dashboard | `localhost:3000` |
+| `ollama` | Optional local Coordinator LLM (`local-llm` profile) | Internal Compose network |
 
 The web image includes the Next.js standalone production output. The streaming
 service mounts the model and dashboard data read-only. The producer mounts only
@@ -190,6 +237,8 @@ the replay script and ride dataset it needs.
 
 Kafka exposes an internal listener at `kafka:9092` for Compose services and an
 external listener at `localhost:9094` for host-side tools.
+The PostgreSQL service uses trust authentication for this localhost-only
+development demo; do not expose this Compose database to an untrusted network.
 
 ## Run the demo
 
@@ -198,11 +247,30 @@ Run from the repository root.
 ### First build and start
 
 ```powershell
-docker compose up --build -d
+docker compose up --build -d kafka postgres streaming web
 ```
 
-This builds the images, starts Kafka, waits for streaming health, starts the
-producer replay, and starts the web dashboard.
+This builds and starts the broker, database, streaming API, and dashboard. It
+does not replay the ride CSV automatically.
+
+### Run a small replay first
+
+```powershell
+docker compose --profile replay run --rm producer python kafka_ride_producer.py --limit 500 --speedup 0
+```
+
+Check the output and state before increasing the limit:
+
+```powershell
+docker compose logs --tail=80 streaming
+Invoke-RestMethod http://localhost:8000/state | ConvertTo-Json -Depth 8
+```
+
+When the bounded replay works, run a larger demo replay explicitly:
+
+```powershell
+docker compose --profile replay run --rm producer python kafka_ride_producer.py --limit 100000 --speedup 3600 --max-sleep 0.02
+```
 
 ### Normal start without rebuilding
 
@@ -232,11 +300,29 @@ docker compose ps
 docker compose logs -f
 ```
 
-### Follow only the pipeline logs
+### Follow service and producer logs
 
 ```powershell
-docker compose logs -f kafka streaming producer
+docker compose logs -f kafka postgres streaming
 ```
+
+The `/kafka` page consumes producer messages published to `pipeline_logs` and
+the streaming service's live state. The bounded `docker compose run` command
+prints producer delivery totals in its terminal; periodic producer progress is
+also forwarded to `pipeline_logs`.
+
+### Reset for a repeat presentation
+
+The PostgreSQL volume intentionally survives `docker compose down` so agent
+state can recover after a restart. To clear that saved state before replaying
+the same historical CSV from its beginning, run:
+
+```powershell
+docker compose down -v
+```
+
+This removes the Compose project's PostgreSQL and optional Ollama data volumes.
+Do not use it when you need to preserve the agent's persisted state.
 
 ### Stop the demo
 
@@ -273,20 +359,13 @@ configured.
 
 ### Counts remain zero
 
-Check that the producer is running or has completed successfully:
+The bounded replay prints delivered and failed totals in the terminal. Producer
+progress is also sent to the Kafka log topic for the `/kafka` view.
+
+For a bounded smoke test:
 
 ```powershell
-docker compose logs producer
-```
-
-A healthy replay reports delivered messages and zero failures. The consumer is
-configured with `earliest` offsets and the producer waits for streaming health,
-so a fresh Compose startup can consume the replay reliably.
-
-For a bounded smoke test before a full replay:
-
-```powershell
-docker compose run --rm producer python kafka_ride_producer.py --limit 100 --speedup 0
+docker compose --profile replay run --rm producer python kafka_ride_producer.py --limit 100 --speedup 0
 ```
 
 Expected state after the replay includes `status=connected`, consumed events,
@@ -311,37 +390,27 @@ docker compose up --build -d streaming
 For producer changes:
 
 ```powershell
-docker compose up --build -d producer
+docker compose --profile replay build producer
 ```
 
-The default Compose producer command replays 100,000 records. Do not start it
-until the bounded smoke test succeeds:
+Start larger replays only after the bounded smoke test succeeds:
 
 ```powershell
-docker compose up -d producer
+docker compose --profile replay run --rm producer python kafka_ride_producer.py --limit 100000 --speedup 3600 --max-sleep 0.02
 ```
 
-## Validation completed
-
-The following checks were run successfully:
+Run the focused agent tests after installing the streaming requirements:
 
 ```powershell
-python -m py_compile streaming_service.py kafka_ride_producer.py
-npx tsc --noEmit
-docker compose config --quiet
+python -m unittest discover -s tests
 ```
 
-The running service was also verified through:
-
-- `docker compose ps`
-- `http://localhost:8000/health`
-- `http://localhost:8000/state`
-- Kafka topic listing
-- Producer delivery logs
-- Streaming consumer state
-
-The verified live state reached `connected`, consumed ride events, published
-predictions, and reported zero consumer errors.
+On this update, all four focused agent tests passed, including the three-window
+evaluation, restore/deduplication, and operator-escalation cases. A smoke run
+loaded the supplied Random Forest artifact and returned forecasts for all 52
+zones. Python compilation and `docker compose config --quiet` also passed.
+Docker Engine was unavailable, so Kafka/PostgreSQL runtime integration and
+database-row verification remain untested here.
 
 ## Data and project integrity notes
 

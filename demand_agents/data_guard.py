@@ -46,7 +46,7 @@ def validate_events(
             reason = "duplicate_ride"
 
         if reason:
-            rejected.append({"index": index, "reason": reason})
+            rejected.append({"index": index, "reason": reason, "event": event})
         else:
             current_ids.add(ride_id)
             accepted.append((timestamp, event))

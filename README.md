@@ -8,8 +8,9 @@ becomes a 15-minute forecast and a dispatch advisory.
 
 ```text
 Historical ride CSV -> Kafka ride_requests -> streaming service
-  -> LangGraph: validate -> build zone features -> forecast -> advise -> evaluate
-  -> Kafka predictions + streaming state API -> Next.js /kafka
+  -> LangGraph six-agent cycle: Data Guard -> Demand State -> Forecast Planner
+     -> Dispatch Advisor -> Performance Learner -> Coordinator
+  -> PostgreSQL shared state/outbox -> Kafka predictions -> streaming API -> Next.js
 ```
 
 | Module | Role |
@@ -19,57 +20,60 @@ Historical ride CSV -> Kafka ride_requests -> streaming service
 | `demand_agents/forecast_planner.py` | Runs the contextual Random Forest. LangGraph selects the labeled persistence baseline if the model is missing or fails. |
 | `demand_agents/dispatch_advisor.py` | Ranks zones by forecast demand above their recent rate. Recommendations are advisory. |
 | `demand_agents/performance_learner.py` | Calculates MAE and RMSE once the next three five-minute windows have closed. |
-| `demand_agents/coordinator.py` | Runs the graph and sends repeated fallbacks or repeated high errors to operator review. |
+| `demand_agents/coordinator.py` | Coordinates the graph, tracks agent routes, and requests operator review after repeated fallbacks or high errors. |
+| `demand_agents/agent_registry.py` | Describes the six roles, AIMA categories, and each role's tool allowlist. |
+| `demand_agents/coordinator_agent.py` | Produces a factual operator brief with optional local Ollama/Qwen3; uses a deterministic brief when disabled or unavailable. |
+| `demand_agents/postgres_memory.py` | Persists ride/quarantine records, zone windows, forecasts, errors, briefs, agent state, and a prediction outbox. |
 
-The streaming service already calls the coordinator. The producer keeps the
-historical ride time in `event_time` for windowing and uses the send time for
-Kafka retention. The dashboard shows the latest graph route, forecast source,
-advisories, evaluation, and review messages.
+The streaming service loads `RandomForest_contextual.joblib` and uses the same
+feature builder as the offline pipeline. PostgreSQL restores demand history,
+deduplication state, metrics, and pending forecasts across service restarts.
+The database outbox provides at-least-once publication; it does not claim
+exactly-once delivery. Dispatch recommendations are advisory. A repeated
+high-error signal requests model retraining for operator review; it does not
+silently retrain the production model.
 
-## Run against an existing Kafka broker
+## Run locally
 
-Run these commands from the checkout root on the teammate's machine. The
-examples use PowerShell. Use the installed Python packages and Next.js
-dependencies. If the machine needs them, install with
-`python -m pip install -r requirements-streaming.txt` and `npm ci`.
+Start Kafka and PostgreSQL first:
 
-1. Place the team's CSV at `rides_contextual_synthetic.csv` and its trusted
-   model at `ml_results/models/RandomForest_contextual.joblib`. The CSV path can
-   also be set with `RIDE_DATASET_PATH`.
-2. Start the streaming service in one terminal.
+```powershell
+docker compose up -d kafka postgres
+```
 
-   ```powershell
-   $env:KAFKA_BROKER = 'localhost:9094'
-   python streaming_service.py
-   ```
+Install dependencies if needed with:
 
-3. Start Next.js in another terminal. Open
-   [the Kafka console](http://localhost:3000/kafka).
+```powershell
+python -m pip install -r requirements-streaming.txt
+npm ci
+```
 
-   ```powershell
-   $env:STREAMING_STATE_URL = 'http://127.0.0.1:8000/state'
-   npm run dev
-   ```
+Then start the streaming service in one terminal:
 
-4. Send a bounded CSV replay from a third terminal.
+```powershell
+$env:KAFKA_BROKER = 'localhost:9094'
+$env:POSTGRES_DSN = 'postgresql://rideheli@localhost:5432/rideheli'
+python streaming_service.py
+```
 
-   ```powershell
-   $env:KAFKA_BROKER = 'localhost:9094'
-   python kafka_ride_producer.py --limit 100000 --speedup 3600 --max-sleep 0.02
-   ```
+Start Next.js in a second terminal:
 
-Replace `localhost:9094` in both Kafka commands with the broker address that
-your machine can reach. The defaults are `ride_requests`, `predictions`, and
-`pipeline_logs`. For a clean run on a broker with prior demo data, use a fresh
-input topic and log topic on **both** the producer and streaming service. Set
-`KAFKA_INPUT_TOPIC` and `KAFKA_LOG_TOPIC` to those names, and set a fresh
-`KAFKA_GROUP_ID`, `KAFKA_LOG_GROUP_ID`, and `KAFKA_OUTPUT_TOPIC` on the
-streaming service. Create the topics first if broker auto-creation is disabled.
+```powershell
+$env:STREAMING_STATE_URL = 'http://127.0.0.1:8000/state'
+npm run dev
+```
 
-On a machine with Docker images already built, `docker compose up -d --no-build`
-starts those images. Build the current images on a machine with sufficient
-storage if they predate this change. See [demo setup](DEMO_SETUP.md) for the
-existing Docker configuration.
+Replay a small sample from a third terminal before increasing the limit:
+
+```powershell
+$env:KAFKA_BROKER = 'localhost:9094'
+python kafka_ride_producer.py --limit 500 --speedup 0
+```
+
+See [demo setup](DEMO_SETUP.md) for the bounded Docker workflow, repeat-run
+reset instructions, optional local Ollama coordinator, and service monitoring.
+For a detailed, step-by-step explanation of the agents and shared memory, read
+[the Agentic AI guide](docs/AGENTIC_AI_GUIDE.md).
 
 ## Handoff checks
 
@@ -84,14 +88,14 @@ existing Docker configuration.
   Look for `persistence_baseline` on predictions and `operator_review` in the
   graph route after repeated fallbacks.
 - The service buffers events until the event-time watermark or replay idle flush.
-  Restarting clears the agent's in-memory history and pending evaluations. Replay
-  into fresh topics and a fresh consumer group to reproduce a complete run.
+  PostgreSQL restores the latest agent history and pending evaluation on
+  restart. Use `docker compose down -v` when you intentionally want to replay
+  the same historical data from a clean state.
 
-Verified with the project's CSV producer, a real Kafka broker, the streaming
-service, and the running Next.js API. Synthetic replays published 312 forecasts
-across six windows in each of the Random Forest and missing-model runs. The team
-still needs to run the checks above with its trained model and full ride CSV.
-The full Compose build was stopped when the test machine ran low on disk.
+The base Kafka/model path was verified earlier with bounded synthetic replays.
+Run the focused agent tests below for the persistent-state and graph changes.
+A full Kafka/PostgreSQL replay was not verified on this update unless those
+services are available on the current machine.
 
 ## Offline check without Kafka
 
@@ -106,6 +110,7 @@ With the Python dependencies already installed, save these four lines as
 ```
 
 ```powershell
+python -m unittest discover -s tests
 python -m demand_agents windows.jsonl --baseline
 # Optional: use the trained artifact instead of the baseline.
 python -m demand_agents windows.jsonl --model ml_results/models/RandomForest_contextual.joblib

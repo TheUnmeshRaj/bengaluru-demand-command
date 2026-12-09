@@ -26,8 +26,17 @@ type DashboardData = {
   latestTimestamp: string;
   zones: Zone[];
   hourly: { hour: number; demand: number }[];
-  metrics: { Model: string; Split: string; MAE: string; RMSE: string; WAPE_percent: string }[];
+  metrics: ModelMetric[];
   pipeline: { broker: string; inputTopic: string; window: string; horizon: string; delivery: string };
+};
+
+type ModelMetric = {
+  Model: string;
+  Split: string;
+  Rows: string;
+  MAE: string;
+  RMSE: string;
+  WAPE_percent: string;
 };
 
 type LiveState = {
@@ -50,6 +59,74 @@ type ContextData = {
 
 const formatNumber = (value: number) => new Intl.NumberFormat("en-IN", { maximumFractionDigits: 0 }).format(value);
 
+function ModelPerformanceReview({ metrics }: { metrics: ModelMetric[] }) {
+  const testMetrics = metrics
+    .filter((metric) => metric.Split === "test")
+    .sort((a, b) => Number(a.WAPE_percent) - Number(b.WAPE_percent));
+  const activeModel = testMetrics.find((metric) => metric.Model === "RandomForest_contextual");
+  const historicalForest = testMetrics.find((metric) => metric.Model === "RandomForest_historical");
+  const baseline = testMetrics.find((metric) => metric.Model === "Persistence_baseline");
+  const bestModel = testMetrics[0];
+  const activeWape = Number(activeModel?.WAPE_percent);
+  const baselineWape = Number(baseline?.WAPE_percent);
+  const wapePointsSaved = baselineWape - activeWape;
+  const relativeWapeReduction = baselineWape > 0
+    ? (wapePointsSaved / baselineWape) * 100
+    : 0;
+  const contextWapeChange = Number(historicalForest?.WAPE_percent) - activeWape;
+  const testRows = Number(activeModel?.Rows);
+
+  return (
+    <section className="panel metrics-panel">
+      <span className="section-kicker">MODEL VALIDATION</span>
+      <h3>Performance review · test split</h3>
+      <p className="page-muted">
+        Offline holdout results across {Number.isFinite(testRows) ? formatNumber(testRows) : "—"} zone-window rows.
+        Lower MAE, RMSE, and WAPE indicate smaller errors.
+      </p>
+      {activeModel && baseline ? (
+        <div className="metric-review">
+          <strong>Serving model: Random Forest contextual</strong>
+          <p>
+            WAPE is {wapePointsSaved.toFixed(1)} percentage points lower than the persistence baseline
+            ({relativeWapeReduction.toFixed(1)}% relative reduction). Its average absolute error is{" "}
+            {Number(activeModel.MAE).toFixed(2)} requests per zone-window (MAE); RMSE is{" "}
+            {Number(activeModel.RMSE).toFixed(2)}.
+          </p>
+          {historicalForest && (
+            <p>
+              Adding context changes Random Forest WAPE by only {Math.abs(contextWapeChange).toFixed(2)} points
+              versus the historical-only model on this test split; that is a very small observed difference.
+            </p>
+          )}
+          {bestModel && bestModel.Model !== activeModel.Model && (
+            <p>
+              Lowest WAPE in this comparison: {bestModel.Model.replace(/_/g, " ")} at{" "}
+              {Number(bestModel.WAPE_percent).toFixed(1)}%; this is {Math.max(0, activeWape - Number(bestModel.WAPE_percent)).toFixed(2)}{" "}
+              points below the serving model. The live service remains configured to use its Random Forest artifact.
+            </p>
+          )}
+        </div>
+      ) : (
+        <p className="page-muted">Test-split metrics for the serving model or baseline are not available.</p>
+      )}
+      <div className="metric-review-list">
+        {testMetrics.map((metric) => (
+          <div className="metric-review-row" key={metric.Model}>
+            <span>{metric.Model.replace(/_/g, " ")}</span>
+            <small>MAE {Number(metric.MAE).toFixed(2)} · RMSE {Number(metric.RMSE).toFixed(2)}</small>
+            <strong>{Number(metric.WAPE_percent).toFixed(1)}% <small>WAPE</small></strong>
+          </div>
+        ))}
+      </div>
+      <p className="metric-review-footnote">
+        These are offline test-set results, not live accuracy. Live MAE/RMSE is shown in the Kafka console after
+        each forecast horizon has actual data.
+      </p>
+    </section>
+  );
+}
+
 function WorkspacePage({ page, data, context, rankedZones, selectedZone, onSelect, live, onToggleLive, streamStatus, liveState }: {
   page: string;
   data: DashboardData;
@@ -66,7 +143,7 @@ function WorkspacePage({ page, data, context, rankedZones, selectedZone, onSelec
     return <section className="workspace-page"><section className="panel map-panel map-page-panel"><div className="panel-header"><div><span className="section-kicker">LIVE MAP / 52 ZONES</span><h3>Move drivers toward the strongest forecast</h3></div><div className="legend"><span><i className="legend-dot low" />Low</span><span><i className="legend-dot mid" />Rising</span><span><i className="legend-dot high" />Hot</span></div></div><DemandMap zones={rankedZones} coordinatesUrl="/data/zone-coordinates.json" selectedZone={selectedZone} onSelect={onSelect} /></section><section className="panel map-side-panel"><span className="section-kicker">SELECTED ZONE</span><h3>{data.zones.find((zone) => zone.id === selectedZone)?.name ?? "Select a zone"}</h3><p className="page-muted">Click any hotspot on the map to see a driver briefing for the next 15 minutes.</p>{rankedZones.slice(0, 8).map((zone, index) => <button key={zone.id} className={zone.id === selectedZone ? "rank-row selected" : "rank-row"} onClick={() => onSelect(zone.id)}><span className="rank">{String(index + 1).padStart(2, "0")}</span><span className="rank-name">{zone.name}<small>{zone.id} · {zone.latest.weather}</small></span><span className="rank-value">{formatNumber(zone.latest.prediction15)}</span></button>)}</section></section>;
   }
   if (page === "Predictions") {
-    return <section className="workspace-page"><section className="panel table-panel"><div className="panel-header"><div><span className="section-kicker">FORECAST REGISTER</span><h3>Next 15-minute demand by zone</h3></div><span className="refresh">Updated every 5 min</span></div><div className="prediction-table"><div className="table-row table-head"><span>RANK / ZONE</span><span>LAST 5 MIN</span><span>NEXT 15 MIN</span><span>CHANGE</span><span>CONTEXT</span></div>{rankedZones.map((zone, index) => { const change = zone.latest.prediction15 - zone.latest.demandLast5; return <div className="table-row" key={zone.id}><span className="table-zone"><b>{String(index + 1).padStart(2, "0")}</b><strong>{zone.name}</strong><small>{zone.id}</small></span><span>{formatNumber(zone.latest.demandLast5)}</span><span className="table-prediction">{formatNumber(zone.latest.prediction15)}</span><span className={change >= 0 ? "change-up" : "change-down"}>{change >= 0 ? "▲" : "▼"} {formatNumber(Math.abs(change))}</span><span className="context-tag">{zone.latest.event ? zone.latest.eventType : zone.latest.weather}</span></div>; })}</div></section><section className="panel metrics-panel"><span className="section-kicker">MODEL VALIDATION</span><h3>Test split metrics</h3><p className="page-muted">Reported from the existing contextual and historical model runs.</p>{data.metrics.filter((metric) => metric.Split === "test").map((metric) => <div className="metric-row" key={metric.Model}><span>{metric.Model.replace("_", " ")}</span><strong>{Number(metric.WAPE_percent).toFixed(1)}% <small>WAPE</small></strong></div>)}</section></section>;
+    return <section className="workspace-page"><section className="panel table-panel"><div className="panel-header"><div><span className="section-kicker">FORECAST REGISTER</span><h3>Next 15-minute demand by zone</h3></div><span className="refresh">Updated every 5 min</span></div><div className="prediction-table"><div className="table-row table-head"><span>RANK / ZONE</span><span>LAST 5 MIN</span><span>NEXT 15 MIN</span><span>CHANGE</span><span>CONTEXT</span></div>{rankedZones.map((zone, index) => { const change = zone.latest.prediction15 - zone.latest.demandLast5; return <div className="table-row" key={zone.id}><span className="table-zone"><b>{String(index + 1).padStart(2, "0")}</b><strong>{zone.name}</strong><small>{zone.id}</small></span><span>{formatNumber(zone.latest.demandLast5)}</span><span className="table-prediction">{formatNumber(zone.latest.prediction15)}</span><span className={change >= 0 ? "change-up" : "change-down"}>{change >= 0 ? "▲" : "▼"} {formatNumber(Math.abs(change))}</span><span className="context-tag">{zone.latest.event ? zone.latest.eventType : zone.latest.weather}</span></div>; })}</div></section><ModelPerformanceReview metrics={data.metrics} /></section>;
   }
   if (page === "Driver plan") {
     const top = rankedZones.slice(0, 3);

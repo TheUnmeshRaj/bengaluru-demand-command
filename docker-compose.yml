@@ -25,6 +25,24 @@ services:
       timeout: 5s
       retries: 12
 
+  postgres:
+    image: postgres:16-alpine
+    container_name: bengaluru-demand-postgres
+    environment:
+      POSTGRES_DB: rideheli
+      POSTGRES_USER: rideheli
+      POSTGRES_HOST_AUTH_METHOD: trust
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - agentic_postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U rideheli -d rideheli"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
   streaming:
     build:
       context: .
@@ -36,6 +54,9 @@ services:
       KAFKA_OUTPUT_TOPIC: predictions
       KAFKA_LOG_TOPIC: pipeline_logs
       STREAMING_API_PORT: 8000
+      POSTGRES_DSN: postgresql://rideheli@postgres:5432/rideheli
+      OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-}
+      OLLAMA_MODEL: ${OLLAMA_MODEL:-qwen3}
     ports:
       - "8000:8000"
     healthcheck:
@@ -49,8 +70,12 @@ services:
     depends_on:
       kafka:
         condition: service_healthy
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
 
   producer:
+    profiles: ["replay"]
     build:
       context: .
       dockerfile: Dockerfile.producer
@@ -78,3 +103,15 @@ services:
       - "3000:3000"
     depends_on:
       - streaming
+
+  ollama:
+    image: ollama/ollama
+    container_name: bengaluru-demand-ollama
+    profiles: ["local-llm"]
+    volumes:
+      - agentic_ollama:/root/.ollama
+    restart: unless-stopped
+
+volumes:
+  agentic_postgres:
+  agentic_ollama:

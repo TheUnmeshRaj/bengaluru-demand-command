@@ -34,6 +34,7 @@ class PerformanceLearner:
             "mae": round(mae, 4),
             "rmse": round(rmse, 4),
             "review_requested": self.high_error_cycles >= 3,
+            "retrain_requested": self.high_error_cycles >= 3,
         }
 
     def track(self, origin, forecasts, model):
