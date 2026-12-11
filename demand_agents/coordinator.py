@@ -7,7 +7,7 @@ from math import isfinite
 from time import monotonic
 from typing import Any, Literal, TypedDict
 
-from langgraph.graph import END, START, StateGraph
+from langgraph.graph import END, START, StateGraph #type: ignore 
 
 from demand_features import IST, ZONE_NAMES, window_start
 from .agent_registry import AGENTS
